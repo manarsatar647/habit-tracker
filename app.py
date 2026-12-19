@@ -4,7 +4,10 @@ The SQL statements are written out inside each page function on purpose,
 so every feature can be traced to the query that powers it.
 """
 import calendar
+import hashlib
+import hmac
 import html
+import os
 import re
 from datetime import date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
@@ -27,7 +30,9 @@ EMOJIS = ["✅", "📚", "🏃", "💧", "🧘", "😴", "🥗", "💪", "🧠",
 TXT = {
     "ar": {
         "app": "متتبع العادات", "name": "الاسم", "email": "البريد الإلكتروني", "age": "العمر",
-        "enter": "دخول", "login_hint": "إذا كان بريدك مسجلاً تدخل إلى حسابك، وإذا كان جديداً يُنشأ لك حساب.",
+        "enter": "دخول", "password": "كلمة المرور", "tab_login": "تسجيل الدخول", "tab_signup": "حساب جديد",
+        "signup": "إنشاء الحساب", "err_login": "البريد أو كلمة المرور غير صحيحة.",
+        "err_pw": "كلمة المرور من 8 إلى 128 حرفاً.", "err_user_exists": "هذا البريد مسجل مسبقاً، سجّل دخولك.",
         "err_fields": "اكتب الاسم والبريد الإلكتروني.", "err_email": "صيغة البريد الإلكتروني غير صحيحة.",
         "welcome": "أهلاً", "lang_pick": "اللغة",
         "nav_today": "اليوم", "nav_habits": "عاداتي", "nav_schedule": "الجدول",
@@ -36,7 +41,7 @@ TXT = {
         "logout": "تسجيل الخروج", "date": "التاريخ", "no_habits": "لا توجد عادات بعد. أضف أول عادة من صفحة «عاداتي».",
         "habit_name": "اسم العادة", "emoji": "الإيموجي", "color": "اللون",
         "set_reminder": "تفعيل التذكير", "reminder_time": "وقت التذكير", "add": "إضافة",
-        "added": "تمت الإضافة", "exists": "هذه العادة موجودة مسبقاً.", "name_missing": "اكتب الاسم أولاً.",
+        "added": "تمت الإضافة", "exists": "أنت تتابع هذه العادة مسبقاً.", "name_missing": "اكتب الاسم أولاً.",
         "delete": "حذف", "confirm_delete": "تأكيد الحذف (تُحذف سجلاتها أيضاً)",
         "reminder_at": "تذكير", "no_reminder": "بدون تذكير", "new_habit": "عادة جديدة",
         "week": "أسبوعي", "month": "شهري", "view": "العرض",
@@ -50,11 +55,13 @@ TXT = {
         "due_tomorrow": "مهام موعدها غداً", "due_today": "مهام موعدها اليوم", "overdue_banner": "مهام متأخرة",
         "time_now": "حان وقت", "time_later": "تذكيرات لاحقاً اليوم", "cal_add": "أضف مهمة بموعد نهائي",
         "prev": "الشهر السابق", "next": "الشهر التالي", "task_added": "تمت إضافة المهمة",
-        "habit_color_hint": "اللون والإيموجي يظهران في الجداول والرسوم",
+        "habit_color_hint": "اللون والإيموجي يظهران في الجداول والرسوم", "save": "حفظ",
     },
     "en": {
         "app": "Habit Tracker", "name": "Name", "email": "Email", "age": "Age",
-        "enter": "Enter", "login_hint": "If your email is registered you will be logged in, otherwise a new account is created.",
+        "enter": "Log in", "password": "Password", "tab_login": "Log in", "tab_signup": "New account",
+        "signup": "Create account", "err_login": "Wrong email or password.",
+        "err_pw": "The password must be 8 to 128 characters.", "err_user_exists": "This email is already registered, please log in.",
         "err_fields": "Enter your name and email.", "err_email": "The email format is not valid.",
         "welcome": "Welcome", "lang_pick": "Language",
         "nav_today": "Today", "nav_habits": "My habits", "nav_schedule": "Schedule",
@@ -63,7 +70,7 @@ TXT = {
         "logout": "Log out", "date": "Date", "no_habits": "No habits yet. Add your first one from “My habits”.",
         "habit_name": "Habit name", "emoji": "Emoji", "color": "Color",
         "set_reminder": "Enable reminder", "reminder_time": "Reminder time", "add": "Add",
-        "added": "Added", "exists": "This habit already exists.", "name_missing": "Enter a name first.",
+        "added": "Added", "exists": "You already follow this habit.", "name_missing": "Enter a name first.",
         "delete": "Delete", "confirm_delete": "Confirm delete (its logs are deleted too)",
         "reminder_at": "Reminder", "no_reminder": "No reminder", "new_habit": "New habit",
         "week": "Weekly", "month": "Monthly", "view": "View",
@@ -77,7 +84,7 @@ TXT = {
         "due_tomorrow": "Tasks due tomorrow", "due_today": "Tasks due today", "overdue_banner": "Overdue tasks",
         "time_now": "Time for", "time_later": "Reminders later today", "cal_add": "Add a task with a deadline",
         "prev": "Previous month", "next": "Next month", "task_added": "Task added",
-        "habit_color_hint": "Color and emoji appear in the tables and charts",
+        "habit_color_hint": "Color and emoji appear in the tables and charts", "save": "Save",
     },
 }
 DAYS = {
@@ -184,9 +191,9 @@ def chart_style(chart, theme):
 # ----------------------------------------------------------------------------
 def banners(uid, today):
     rows = run(
-        "SELECT title, due_date FROM tasks "
-        "WHERE user_id = %s AND NOT is_done AND due_date <= %s::date + 1 "
-        "ORDER BY due_date",
+        "SELECT t.title, ut.due_date FROM user_tasks ut JOIN tasks t ON t.task_id = ut.task_id "
+        "WHERE ut.user_id = %s AND NOT ut.is_done AND ut.due_date <= %s::date + 1 "
+        "ORDER BY ut.due_date",
         (uid, today),
     )
     late = [r[0] for r in rows if r[1] < today]
@@ -203,6 +210,24 @@ def banners(uid, today):
 # ----------------------------------------------------------------------------
 # Sign up / log in (feature 1)
 # ----------------------------------------------------------------------------
+def hash_password(password, salt=None):
+    """Salted PBKDF2 hash, stored as 'salt:hash'. The password itself is never stored."""
+    salt = salt or os.urandom(16)
+    return salt.hex() + ":" + hashlib.pbkdf2_hmac("sha256", password.encode(), salt, 200_000).hex()
+
+
+def check_password(password, stored):
+    salt = bytes.fromhex(stored.split(":")[0])
+    return hmac.compare_digest(hash_password(password, salt), stored)
+
+
+def enter(row):
+    uid, full_name, theme, language = row[:4]
+    st.session_state["user"] = {"id": uid, "name": full_name, "theme": theme}
+    st.session_state["lang"] = language
+    st.rerun()
+
+
 def login_screen():
     st.title("✅ " + t("app"))
     choice = st.radio(t("lang_pick"), ["ar", "en"], index=0 if st.session_state.get("lang", "ar") == "ar" else 1,
@@ -210,31 +235,45 @@ def login_screen():
     if choice != st.session_state.get("lang", "ar"):
         st.session_state["lang"] = choice
         st.rerun()
-    st.caption(t("login_hint"))
-    with st.form("login"):
-        name = st.text_input(t("name")).strip()
-        email = st.text_input(t("email")).strip().lower()
-        age = st.number_input(t("age"), min_value=5, max_value=120, value=18, step=1)
-        go = st.form_submit_button(t("enter"))
-    if not go:
-        return
-    if not name or not email:
-        st.error(t("err_fields"))
-    elif not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email):
-        st.error(t("err_email"))
-    else:
-        row = run("SELECT user_id, full_name, theme, language FROM users WHERE email = %s", (email,))
-        if not row:
-            row = run(
-                "INSERT INTO users (full_name, email, age) VALUES (%s, %s, %s) "
-                "ON CONFLICT (email) DO NOTHING "
-                "RETURNING user_id, full_name, theme, language",
-                (name, email, int(age)),
-            ) or run("SELECT user_id, full_name, theme, language FROM users WHERE email = %s", (email,))
-        uid, full_name, theme, language = row[0]
-        st.session_state["user"] = {"id": uid, "name": full_name, "theme": theme}
-        st.session_state["lang"] = language
-        st.rerun()
+    tab_in, tab_up = st.tabs([t("tab_login"), t("tab_signup")])
+
+    with tab_in:
+        with st.form("login"):
+            email = st.text_input(t("email"), key="in_email").strip().lower()
+            pw = st.text_input(t("password"), type="password", key="in_pw")
+            go = st.form_submit_button(t("enter"))
+        if go:
+            row = run("SELECT user_id, full_name, theme, language, password_hash FROM users WHERE email = %s",
+                      (email,))
+            if row and check_password(pw, row[0][4]):
+                enter(row[0])
+            else:
+                st.error(t("err_login"))  # same message for a wrong email or a wrong password
+
+    with tab_up:
+        with st.form("signup"):
+            name = st.text_input(t("name"), key="up_name").strip()
+            email = st.text_input(t("email"), key="up_email").strip().lower()
+            age = st.number_input(t("age"), min_value=5, max_value=120, value=18, step=1, key="up_age")
+            pw = st.text_input(t("password"), type="password", key="up_pw")
+            go = st.form_submit_button(t("signup"))
+        if go:
+            if not name or not email:
+                st.error(t("err_fields"))
+            elif not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email):
+                st.error(t("err_email"))
+            elif not 8 <= len(pw) <= 128:
+                st.error(t("err_pw"))
+            else:
+                row = run(
+                    "INSERT INTO users (full_name, email, password_hash, age) VALUES (%s, %s, %s, %s) "
+                    "ON CONFLICT (email) DO NOTHING RETURNING user_id, full_name, theme, language",
+                    (name, email, hash_password(pw), int(age)),
+                )
+                if row:
+                    enter(row[0])
+                else:
+                    st.error(t("err_user_exists"))
 
 
 # ----------------------------------------------------------------------------
@@ -246,9 +285,10 @@ def page_today(uid, today, now):
     day = st.date_input(t("date"), value=today, max_value=today)
     # Habits that exist on this day, with a flag telling whether a log row exists for it.
     rows = run(
-        "SELECT h.habit_id, h.habit_name, h.emoji, h.color, h.reminder_time, (l.log_id IS NOT NULL) AS done "
-        "FROM habits h LEFT JOIN habit_logs l ON l.habit_id = h.habit_id AND l.log_date = %s "
-        "WHERE h.user_id = %s AND h.start_date <= %s ORDER BY h.habit_id",
+        "SELECT uh.user_habit_id, h.habit_name, uh.emoji, uh.color, uh.reminder_time, (l.log_id IS NOT NULL) AS done "
+        "FROM user_habits uh JOIN habits h ON h.habit_id = uh.habit_id "
+        "LEFT JOIN habit_logs l ON l.user_habit_id = uh.user_habit_id AND l.log_date = %s "
+        "WHERE uh.user_id = %s AND uh.start_date <= %s ORDER BY uh.user_habit_id",
         (day, uid, day),
     )
     if not rows:
@@ -270,12 +310,13 @@ def page_today(uid, today, now):
         checked = c2.checkbox(f"{emoji} {name}", value=done, key=f"chk_{hid}_{day}")
         if checked and not done:
             # Ownership check: only insert if this habit belongs to the logged-in user.
-            run("INSERT INTO habit_logs (habit_id, log_date) "
-                "SELECT habit_id, %s FROM habits WHERE habit_id = %s AND user_id = %s "
-                "ON CONFLICT (habit_id, log_date) DO NOTHING", (day, hid, uid))
+            run("INSERT INTO habit_logs (user_habit_id, log_date) "
+                "SELECT user_habit_id, %s FROM user_habits "
+                "WHERE user_habit_id = %s AND user_id = %s AND start_date <= %s "
+                "ON CONFLICT (user_habit_id, log_date) DO NOTHING", (day, hid, uid, day))
         elif done and not checked:
-            run("DELETE FROM habit_logs WHERE habit_id = %s AND log_date = %s "
-                "AND habit_id IN (SELECT habit_id FROM habits WHERE user_id = %s)", (hid, day, uid))
+            run("DELETE FROM habit_logs WHERE user_habit_id = %s AND log_date = %s "
+                "AND user_habit_id IN (SELECT user_habit_id FROM user_habits WHERE user_id = %s)", (hid, day, uid))
         ticked += 1 if checked else 0
     bar.progress(ticked / len(rows), text=f"{ticked} / {len(rows)}")
 
@@ -299,16 +340,28 @@ def page_habits(uid, today):
             if not name:
                 st.error(t("name_missing"))
             else:
-                created = run(
-                    "INSERT INTO habits (user_id, habit_name, color, emoji, reminder_time, start_date) "
-                    "VALUES (%s, %s, %s, %s, %s, %s) "
-                    "ON CONFLICT (user_id, habit_name) DO NOTHING RETURNING habit_id",
-                    (uid, name, color, emoji, rem if want else None, today),
-                )
+                # One statement, two steps: (1) put the name in the shared catalog if it is new
+                # (the unique index ignores case and spaces), (2) link it to this user with their own settings.
+                add_sql = (
+                    "WITH new_h AS ("
+                    "  INSERT INTO habits (habit_name) VALUES (%s) ON CONFLICT DO NOTHING RETURNING habit_id), "
+                    "h AS ("
+                    "  SELECT habit_id FROM new_h "
+                    "  UNION ALL SELECT habit_id FROM habits WHERE lower(btrim(habit_name)) = lower(btrim(%s))) "
+                    "INSERT INTO user_habits (user_id, habit_id, color, emoji, reminder_time, start_date) "
+                    "SELECT %s, habit_id, %s, %s, %s, %s FROM h LIMIT 1 "
+                    "ON CONFLICT (user_id, habit_id) DO NOTHING RETURNING user_habit_id")
+                args = (name, name, uid, color, emoji, rem if want else None, today)
+                created = run(add_sql, args)
+                if not created and not run(
+                        "SELECT 1 FROM user_habits uh JOIN habits h ON h.habit_id = uh.habit_id "
+                        "WHERE uh.user_id = %s AND lower(btrim(h.habit_name)) = lower(btrim(%s))", (uid, name)):
+                    created = run(add_sql, args)  # rare race: two people created the same new name at once
                 st.success(t("added")) if created else st.error(t("exists"))
     st.divider()
-    habits = run("SELECT habit_id, habit_name, emoji, color, reminder_time FROM habits "
-                 "WHERE user_id = %s ORDER BY habit_id", (uid,))
+    habits = run("SELECT uh.user_habit_id, h.habit_name, uh.emoji, uh.color, uh.reminder_time "
+                 "FROM user_habits uh JOIN habits h ON h.habit_id = uh.habit_id "
+                 "WHERE uh.user_id = %s ORDER BY uh.user_habit_id", (uid,))
     for hid, name, emoji, color, rem in habits:
         c1, c2, c3, c4 = st.columns([0.03, 0.5, 0.27, 0.2])
         c1.markdown(f'<div style="width:6px;height:30px;border-radius:3px;background:{safe_color(color)}"></div>',
@@ -317,7 +370,8 @@ def page_habits(uid, today):
         c3.caption(f"⏰ {rem:%H:%M}" if rem else t("no_reminder"))
         with c4.popover(t("delete")):
             if st.button(t("confirm_delete"), key=f"del_h{hid}"):
-                run("DELETE FROM habits WHERE habit_id = %s AND user_id = %s", (hid, uid))
+                # Only this user's link (and their logs) is removed; the catalog name stays for others.
+                run("DELETE FROM user_habits WHERE user_habit_id = %s AND user_id = %s", (hid, uid))
                 st.rerun()
 
 
@@ -371,12 +425,12 @@ def page_schedule(uid, today, lang, theme):
         days = [date(ref.year, ref.month, i) for i in range(1, calendar.monthrange(ref.year, ref.month)[1] + 1)]
     # Every habit x every day (CROSS JOIN), with the log row if one exists (LEFT JOIN).
     rows = run(
-        "SELECT h.habit_id, h.emoji, h.habit_name, h.color, h.start_date, d::date AS day, "
+        "SELECT uh.user_habit_id, uh.emoji, h.habit_name, uh.color, uh.start_date, d::date AS day, "
         "       (l.log_id IS NOT NULL) AS done "
-        "FROM habits h "
+        "FROM user_habits uh JOIN habits h ON h.habit_id = uh.habit_id "
         "CROSS JOIN generate_series(%s::date, %s::date, '1 day') d "
-        "LEFT JOIN habit_logs l ON l.habit_id = h.habit_id AND l.log_date = d::date "
-        "WHERE h.user_id = %s ORDER BY h.habit_id, d",
+        "LEFT JOIN habit_logs l ON l.user_habit_id = uh.user_habit_id AND l.log_date = d::date "
+        "WHERE uh.user_id = %s ORDER BY uh.user_habit_id, d",
         (days[0], days[-1], uid),
     )
     if not rows:
@@ -395,12 +449,13 @@ def page_progress(uid, today, lang, theme):
     st.header(t("nav_progress"))
     banners(uid, today)
     prog = run(
-        "SELECT h.habit_id, h.emoji, h.habit_name, h.color, COUNT(l.log_id) AS done_days, "
-        "       GREATEST(%s::date - h.start_date + 1, 1) AS total_days, "
-        "       ROUND(100.0 * COUNT(l.log_id) / GREATEST(%s::date - h.start_date + 1, 1), 1) AS pct "
-        "FROM habits h LEFT JOIN habit_logs l ON l.habit_id = h.habit_id AND l.log_date <= %s "
-        "WHERE h.user_id = %s GROUP BY h.habit_id, h.emoji, h.habit_name, h.color, h.start_date "
-        "ORDER BY h.habit_id",
+        "SELECT uh.user_habit_id, uh.emoji, h.habit_name, uh.color, COUNT(l.log_id) AS done_days, "
+        "       GREATEST(%s::date - uh.start_date + 1, 1) AS total_days, "
+        "       ROUND(100.0 * COUNT(l.log_id) / GREATEST(%s::date - uh.start_date + 1, 1), 1) AS pct "
+        "FROM user_habits uh JOIN habits h ON h.habit_id = uh.habit_id "
+        "LEFT JOIN habit_logs l ON l.user_habit_id = uh.user_habit_id AND l.log_date <= %s "
+        "WHERE uh.user_id = %s GROUP BY uh.user_habit_id, uh.emoji, h.habit_name, uh.color, uh.start_date "
+        "ORDER BY uh.user_habit_id",
         (today, today, today, uid),
     )
     if not prog:
@@ -426,7 +481,7 @@ def page_progress(uid, today, lang, theme):
         "SELECT d::date AS day, COUNT(l.log_id) AS n "
         "FROM generate_series(%s::date - 13, %s::date, '1 day') d "
         "LEFT JOIN habit_logs l ON l.log_date = d::date "
-        "     AND l.habit_id IN (SELECT habit_id FROM habits WHERE user_id = %s) "
+        "     AND l.user_habit_id IN (SELECT user_habit_id FROM user_habits WHERE user_id = %s) "
         "GROUP BY d ORDER BY d",
         (today, today, uid),
     )
@@ -442,11 +497,11 @@ def page_progress(uid, today, lang, theme):
 
     # Days with no log row = days the habit was not done (today excluded: it is still open).
     missed = run(
-        "SELECT h.habit_id, d::date FROM habits h "
-        "CROSS JOIN generate_series(GREATEST(h.start_date, %s::date - 29), %s::date - 1, '1 day') d "
-        "WHERE h.user_id = %s AND NOT EXISTS "
-        "  (SELECT 1 FROM habit_logs l WHERE l.habit_id = h.habit_id AND l.log_date = d::date) "
-        "ORDER BY h.habit_id, d",
+        "SELECT uh.user_habit_id, d::date FROM user_habits uh "
+        "CROSS JOIN generate_series(GREATEST(uh.start_date, %s::date - 29), %s::date - 1, '1 day') d "
+        "WHERE uh.user_id = %s AND NOT EXISTS "
+        "  (SELECT 1 FROM habit_logs l WHERE l.user_habit_id = uh.user_habit_id AND l.log_date = d::date) "
+        "ORDER BY uh.user_habit_id, d",
         (today, today, uid),
     )
     by = {}
@@ -471,8 +526,10 @@ def task_form(uid, today, key):
         has_due = st.checkbox(t("has_due"), value=True)
         due = st.date_input(t("due_date"), value=today)
         if st.form_submit_button(t("add_task")) and title:
-            run("INSERT INTO tasks (user_id, title, due_date) VALUES (%s, %s, %s)",
-                (uid, title, due if has_due else None))
+            # One statement: create the task (remembering its creator), then give THIS user their own deadline.
+            run("WITH new_t AS (INSERT INTO tasks (created_by, title) VALUES (%s, %s) RETURNING task_id) "
+                "INSERT INTO user_tasks (user_id, task_id, due_date) SELECT %s, task_id, %s FROM new_t",
+                (uid, title, uid, due if has_due else None))
             st.toast(t("task_added"))
             st.rerun()  # redraw so the reminder banners include the new task
 
@@ -483,12 +540,13 @@ def page_tasks(uid, today):
     with st.expander(t("new_task"), expanded=True):
         task_form(uid, today, "task_form")
     counts = run("SELECT COUNT(*) FILTER (WHERE NOT is_done), COUNT(*) FILTER (WHERE is_done) "
-                 "FROM tasks WHERE user_id = %s", (uid,))[0]
+                 "FROM user_tasks WHERE user_id = %s", (uid,))[0]
     m1, m2 = st.columns(2)
     m1.metric(t("remaining"), counts[0])
     m2.metric(t("completed"), counts[1])
-    tasks = run("SELECT task_id, title, due_date, is_done FROM tasks WHERE user_id = %s "
-                "ORDER BY is_done, due_date NULLS LAST, task_id", (uid,))
+    tasks = run("SELECT t.task_id, t.title, ut.due_date, ut.is_done FROM user_tasks ut "
+                "JOIN tasks t ON t.task_id = ut.task_id WHERE ut.user_id = %s "
+                "ORDER BY ut.is_done, ut.due_date NULLS LAST, t.task_id", (uid,))
     if not tasks:
         st.info(t("no_tasks"))
         return
@@ -498,16 +556,27 @@ def page_tasks(uid, today):
             continue
         st.subheader(section)
         for tid, title, due, done in group:
-            c1, c2, c3 = st.columns([0.6, 0.25, 0.15])
+            c1, c2, c3, c4 = st.columns([0.5, 0.25, 0.13, 0.12])
             checked = c1.checkbox(title, value=done, key=f"task_{tid}")
             if checked != done:
-                run("UPDATE tasks SET is_done = %s WHERE task_id = %s AND user_id = %s", (checked, tid, uid))
+                run("UPDATE user_tasks SET is_done = %s WHERE task_id = %s AND user_id = %s", (checked, tid, uid))
                 st.rerun()
             if due:
                 late = (not done) and due < today
                 c2.caption(f"📅 {due}" + (f" — :red[{t('overdue')}]" if late else ""))
-            if c3.button("🗑", key=f"del_t{tid}"):
-                run("DELETE FROM tasks WHERE task_id = %s AND user_id = %s", (tid, uid))
+            with c3.popover("📅"):
+                has = st.checkbox(t("has_due"), value=due is not None, key=f"hd_{tid}")
+                new_due = st.date_input(t("due_date"), value=due or today, key=f"dd_{tid}")
+                if st.button(t("save"), key=f"sv_{tid}"):
+                    # Only this user's own deadline changes.
+                    run("UPDATE user_tasks SET due_date = %s WHERE task_id = %s AND user_id = %s",
+                        (new_due if has else None, tid, uid))
+                    st.rerun()
+            if c4.button("🗑", key=f"del_t{tid}"):
+                run("DELETE FROM user_tasks WHERE task_id = %s AND user_id = %s", (tid, uid))
+                # A task nobody follows any more is removed from the tasks table.
+                run("DELETE FROM tasks WHERE NOT EXISTS "
+                    "(SELECT 1 FROM user_tasks ut WHERE ut.task_id = tasks.task_id)")
                 st.rerun()
 
 
@@ -532,8 +601,9 @@ def page_calendar(uid, today, lang, theme):
     c3.button(t("next") + " ▶", on_click=shift_month, args=(1, today))
     c2.markdown(f"### {MONTHS[lang][m - 1]} {y}")
     first, last = date(y, m, 1), date(y, m, calendar.monthrange(y, m)[1])
-    tasks = run("SELECT title, due_date, is_done FROM tasks WHERE user_id = %s "
-                "AND due_date BETWEEN %s AND %s ORDER BY due_date, task_id", (uid, first, last))
+    tasks = run("SELECT t.title, ut.due_date, ut.is_done FROM user_tasks ut JOIN tasks t ON t.task_id = ut.task_id "
+                "WHERE ut.user_id = %s AND ut.due_date BETWEEN %s AND %s ORDER BY ut.due_date, t.task_id",
+                (uid, first, last))
     by = {}
     for title, due, done in tasks:
         by.setdefault(due, []).append((title, done))
